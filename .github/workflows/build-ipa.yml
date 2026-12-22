@@ -1,0 +1,71 @@
+name: Build DailyTrace iOS v2.9.0 IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate project.yml directory
+        id: locate
+        run: |
+          PROJ_FILE=$(find . -maxdepth 3 -name "project.yml" | head -n 1)
+          if [ -z "$PROJ_FILE" ]; then
+            echo "Error: project.yml not found in repository!"
+            ls -la
+            exit 1
+          fi
+          PROJ_DIR=$(dirname "$PROJ_FILE")
+          echo "Found project in: $PROJ_DIR"
+          echo "dir=$PROJ_DIR" >> $GITHUB_OUTPUT
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer || true
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: xcodegen generate
+
+      - name: Build Unsigned Release .app
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          xcodebuild \
+            -project DailyTrace.xcodeproj \
+            -scheme DailyTrace \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package Unsigned .ipa
+        working-directory: ${{ steps.locate.outputs.dir }}
+        run: |
+          mkdir -p Payload
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -name "DailyTrace.app" -type d | head -n 1)
+          echo "Found app bundle at: $APP_PATH"
+          cp -r "$APP_PATH" Payload/DailyTrace.app
+          zip -qry DailyTrace-v2.9.0-unsigned.ipa Payload
+          ls -lh DailyTrace-v2.9.0-unsigned.ipa
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DailyTrace-v2.9.0-unsigned-ipa
+          path: ${{ steps.locate.outputs.dir }}/DailyTrace-v2.9.0-unsigned.ipa
+          retention-days: 30
