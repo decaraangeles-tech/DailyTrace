@@ -1,0 +1,45 @@
+workflows:
+  build-dailytrace-ios:
+    name: Build DailyTrace iOS v2.9.0 IPA
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Generate Xcode Project & Build Unsigned IPA
+        script: |
+          set -e
+          PROJ_FILE=$(find . -maxdepth 3 -name "project.yml" | head -n 1)
+          if [ -z "$PROJ_FILE" ]; then
+            echo "Error: project.yml not found!"
+            ls -la
+            exit 1
+          fi
+          PROJ_DIR=$(dirname "$PROJ_FILE")
+          echo "Found project in: $PROJ_DIR"
+          cd "$PROJ_DIR"
+
+          HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+          xcodegen generate
+
+          xcodebuild \
+            -project DailyTrace.xcodeproj \
+            -scheme DailyTrace \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+          rm -rf Payload
+          mkdir -p Payload
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -name "DailyTrace.app" -type d | head -n 1)
+          echo "Found app bundle at: $APP_PATH"
+          cp -r "$APP_PATH" Payload/DailyTrace.app
+          zip -qry "$CM_BUILD_DIR/DailyTrace-v2.9.0-unsigned.ipa" Payload
+          ls -lh "$CM_BUILD_DIR/DailyTrace-v2.9.0-unsigned.ipa"
+    artifacts:
+      - DailyTrace-v2.9.0-unsigned.ipa
