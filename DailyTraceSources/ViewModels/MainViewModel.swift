@@ -55,7 +55,7 @@ final class MainViewModel {
         )
     }
 
-    init(repository: TraceRepository, preferences: AppPreferences init(repository: TraceRepository, preferences: AppPreferences) {) {
+        init(repository: TraceRepository, preferences: AppPreferences) {
         self.repository = repository
         self.preferences = preferences
 
