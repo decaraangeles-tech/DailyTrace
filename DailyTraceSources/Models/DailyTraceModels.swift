@@ -332,6 +332,7 @@ struct SavedPlaceSnapshot: Identifiable, Equatable, Hashable, Sendable {
 struct UserSettings: Equatable, Sendable {
     var stayThresholdMinutes: Int = 10
     var stayRadiusMeters: Int = 45
+    var recordingIntervalSeconds: Int = 3
     var autoStartOnBoot: Bool = true
     var themePresetId: String = ThemePaletteDefaults.defaultPresetId
     var customAccentArgb: UInt32 = ThemePaletteDefaults.defaultAccentArgb
@@ -353,6 +354,7 @@ final class AppPreferences {
     private enum Keys {
         static let stayThresholdMinutes = "stay_threshold_minutes"
         static let stayRadiusMeters = "stay_radius_meters"
+        static let recordingIntervalSeconds = "recording_interval_seconds"
         static let autoStartOnBoot = "auto_start_on_boot"
         static let themePresetId = "theme_preset_id"
         static let customAccentArgb = "custom_accent_argb"
@@ -367,6 +369,7 @@ final class AppPreferences {
     func load() -> UserSettings {
         let stayMinRaw = defaults.object(forKey: Keys.stayThresholdMinutes) as? Int ?? 10
         let stayRadRaw = defaults.object(forKey: Keys.stayRadiusMeters) as? Int ?? 45
+        let recIntervalRaw = defaults.object(forKey: Keys.recordingIntervalSeconds) as? Int ?? 3
         let autoStart = defaults.object(forKey: Keys.autoStartOnBoot) as? Bool ?? true
         let rawPreset = defaults.string(forKey: Keys.themePresetId) ?? ThemePaletteDefaults.defaultPresetId
         let presetId = ThemePaletteDefaults.normalizeThemePresetId(rawPreset)
@@ -378,6 +381,7 @@ final class AppPreferences {
         return UserSettings(
             stayThresholdMinutes: min(max(stayMinRaw, 5), 60),
             stayRadiusMeters: min(max(stayRadRaw, 25), 120),
+            recordingIntervalSeconds: min(max(recIntervalRaw, 1), 15),
             autoStartOnBoot: autoStart,
             themePresetId: presetId,
             customAccentArgb: customArgb | 0xFF000000,
@@ -389,6 +393,7 @@ final class AppPreferences {
     func save(_ settings: UserSettings) {
         defaults.set(min(max(settings.stayThresholdMinutes, 5), 60), forKey: Keys.stayThresholdMinutes)
         defaults.set(min(max(settings.stayRadiusMeters, 25), 120), forKey: Keys.stayRadiusMeters)
+        defaults.set(min(max(settings.recordingIntervalSeconds, 1), 15), forKey: Keys.recordingIntervalSeconds)
         defaults.set(settings.autoStartOnBoot, forKey: Keys.autoStartOnBoot)
         defaults.set(ThemePaletteDefaults.normalizeThemePresetId(settings.themePresetId), forKey: Keys.themePresetId)
         defaults.set(NSNumber(value: settings.customAccentArgb | 0xFF000000), forKey: Keys.customAccentArgb)

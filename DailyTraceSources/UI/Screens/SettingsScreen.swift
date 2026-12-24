@@ -16,6 +16,7 @@ struct SettingsScreen: View {
 
     private let stayDurationOptions = [5, 10, 15, 20, 30]
     private let stayRadiusOptions = [30, 45, 60, 80, 100]
+    private let recordingIntervalOptions = [2, 3, 5]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -62,6 +63,28 @@ struct SettingsScreen: View {
                             ) { enabled in
                                 viewModel.setAutoStartOnBoot(enabled)
                             }
+                            insetDivider
+                            VStack(alignment: .leading, spacing: 0) {
+                                HStack {
+                                    Text("轨迹打点间隔")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(palette.textPrimary)
+                                    Spacer()
+                                    Text("\(viewModel.settings.recordingIntervalSeconds) 秒")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(palette.isDark ? palette.accentPrimary : palette.accentPillFill)
+                                }
+
+                                Spacer().frame(height: 10)
+
+                                MinimalSegmentedSelector(
+                                    options: recordingIntervalOptions,
+                                    selected: viewModel.settings.recordingIntervalSeconds,
+                                    label: { "\($0)秒" },
+                                    onSelect: { viewModel.setRecordingIntervalSeconds($0) }
+                                )
+                            }
+                            .padding(18)
                         }
                     }
 

@@ -7,6 +7,7 @@ import SwiftUI
 struct UserSettingsDto: Codable, Sendable {
     var stayThresholdMinutes: Int = 10
     var stayRadiusMeters: Int = 45
+    var recordingIntervalSeconds: Int = 3
     var autoStartOnBoot: Bool = true
     var themePresetId: String = ThemePaletteDefaults.defaultPresetId
     var customAccentArgb: Int64 = Int64(ThemePaletteDefaults.defaultAccentArgb)
@@ -15,6 +16,7 @@ struct UserSettingsDto: Codable, Sendable {
     init(settings: UserSettings) {
         self.stayThresholdMinutes = settings.stayThresholdMinutes
         self.stayRadiusMeters = settings.stayRadiusMeters
+        self.recordingIntervalSeconds = settings.recordingIntervalSeconds
         self.autoStartOnBoot = settings.autoStartOnBoot
         self.themePresetId = settings.themePresetId
         self.customAccentArgb = Int64(settings.customAccentArgb)
@@ -25,6 +27,7 @@ struct UserSettingsDto: Codable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.stayThresholdMinutes = (try? c.decode(Int.self, forKey: .stayThresholdMinutes)) ?? 10
         self.stayRadiusMeters = (try? c.decode(Int.self, forKey: .stayRadiusMeters)) ?? 45
+        self.recordingIntervalSeconds = (try? c.decode(Int.self, forKey: .recordingIntervalSeconds)) ?? 3
         self.autoStartOnBoot = (try? c.decode(Bool.self, forKey: .autoStartOnBoot)) ?? true
         self.themePresetId = (try? c.decode(String.self, forKey: .themePresetId)) ?? ThemePaletteDefaults.defaultPresetId
         self.customAccentArgb = (try? c.decode(Int64.self, forKey: .customAccentArgb)) ?? Int64(ThemePaletteDefaults.defaultAccentArgb)
@@ -35,6 +38,7 @@ struct UserSettingsDto: Codable, Sendable {
         UserSettings(
             stayThresholdMinutes: min(max(stayThresholdMinutes, 5), 60),
             stayRadiusMeters: min(max(stayRadiusMeters, 25), 120),
+            recordingIntervalSeconds: min(max(recordingIntervalSeconds, 1), 15),
             autoStartOnBoot: autoStartOnBoot,
             themePresetId: ThemePaletteDefaults.normalizeThemePresetId(themePresetId),
             customAccentArgb: UInt32(truncatingIfNeeded: customAccentArgb) | 0xFF000000,

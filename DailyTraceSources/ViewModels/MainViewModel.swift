@@ -55,7 +55,7 @@ final class MainViewModel {
         )
     }
 
-        init(repository: TraceRepository, preferences: AppPreferences) {
+    init(repository: TraceRepository, preferences: AppPreferences) {
         self.repository = repository
         self.preferences = preferences
 
@@ -112,6 +112,7 @@ final class MainViewModel {
     func refreshOnAppForeground() {
         refreshTodayIfRolledOver()
         trackingService.refreshGuardStatus()
+        trackingService.startTrackingIfAuthorized()
         trackingService.refreshTodayStepsOnResume()
         reloadAllState()
     }
@@ -154,6 +155,12 @@ final class MainViewModel {
     func setStayRadiusMeters(_ meters: Int) {
         var next = settings
         next.stayRadiusMeters = min(max(meters, 25), 120)
+        commitSettings(next)
+    }
+
+    func setRecordingIntervalSeconds(_ seconds: Int) {
+        var next = settings
+        next.recordingIntervalSeconds = min(max(seconds, 1), 15)
         commitSettings(next)
     }
 

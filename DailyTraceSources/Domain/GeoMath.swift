@@ -108,12 +108,12 @@ enum GeoMath {
 
     static func smoothSegmentForDisplay(
         _ points: [GeoPoint],
-        minStepMeters: Double = 4.5,
-        dpEpsilonMeters: Double = 3.5
+        minStepMeters: Double = 1.2,
+        dpEpsilonMeters: Double = 0.8
     ) -> [GeoPoint] {
         guard points.count >= 3 else { return points }
 
-        // 1. Min-step filter
+        // 1. Min-step filter (tight 1.2m threshold to preserve road curves)
         var filtered: [GeoPoint] = [points[0]]
         for i in 1..<(points.count - 1) {
             let last = filtered[filtered.count - 1]
@@ -125,19 +125,23 @@ enum GeoMath {
         filtered.append(points[points.count - 1])
         guard filtered.count >= 3 else { return filtered }
 
-        // 2. 1-pass (0.2, 0.6, 0.2) moving average keeping endpoints fixed
+        // 2. Gentle 1-pass (0.15, 0.70, 0.15) smoothing only on closely spaced points (never cuts corners across gaps)
         var smoothed = filtered
         for i in 1..<(filtered.count - 1) {
             let p0 = filtered[i - 1]
             let p1 = filtered[i]
             let p2 = filtered[i + 1]
-            smoothed[i] = GeoPoint(
-                lat: 0.2 * p0.lat + 0.6 * p1.lat + 0.2 * p2.lat,
-                lng: 0.2 * p0.lng + 0.6 * p1.lng + 0.2 * p2.lng
-            )
+            let d1 = distanceMeters(lat1: p0.lat, lng1: p0.lng, lat2: p1.lat, lng2: p1.lng)
+            let d2 = distanceMeters(lat1: p1.lat, lng1: p1.lng, lat2: p2.lat, lng2: p2.lng)
+            if d1 <= 25.0 && d2 <= 25.0 {
+                smoothed[i] = GeoPoint(
+                    lat: 0.15 * p0.lat + 0.70 * p1.lat + 0.15 * p2.lat,
+                    lng: 0.15 * p0.lng + 0.70 * p1.lng + 0.15 * p2.lng
+                )
+            }
         }
 
-        // 3. Douglas-Peucker simplification
+        // 3. Light Douglas-Peucker simplification (0.8m preserves exact turns)
         return douglasPeucker(smoothed, epsilonMeters: dpEpsilonMeters)
     }
 

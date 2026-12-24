@@ -8,7 +8,11 @@ import UIKit
 final class LocationTrackingService: NSObject {
     private let locationManager = CLLocationManager()
     private let pedometer = CMPedometer()
+    private let motionActivityManager = CMMotionActivityManager()
     private let stayDetector = StayPointDetector()
+
+    // iOS 17+ background activity session keeps continuous GPS delivery alive while screen is locked
+    private var backgroundActivitySession: CLBackgroundActivitySession? = nil
 
     private weak var repository: TraceRepository?
     private var currentSettings: UserSettings
@@ -21,6 +25,9 @@ final class LocationTrackingService: NSObject {
 
     private var isLocationListening = false
     private var isStationaryMode = false
+    private var isMotionStationary = false
+    private var lastMotionActivityMs: Int64 = 0
+
     private var stationaryAnchorLat: Double? = nil
     private var stationaryAnchorLng: Double? = nil
     private var stationarySinceMs: Int64 = 0
@@ -33,7 +40,10 @@ final class LocationTrackingService: NSObject {
 
     private var currentStepCadenceSpm: Float = 0
     private var lastCadenceTimestampMs: Int64 = 0
+    private var lastStepIncreaseMs: Int64 = 0
+    private var lastObservedSteps: Int = 0
     private var isPedometerActive = false
+    private var isMotionActivityActive = false
     private var pedometerDayDate: String = ""
 
     init(repository: TraceRepository, settings: UserSettings) {
@@ -43,8 +53,10 @@ final class LocationTrackingService: NSObject {
 
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyBest
+        // Keep distanceFilter = none so iOS never suspends lock-screen GPS updates
         locationManager.distanceFilter = kCLDistanceFilterNone
-        locationManager.activityType = .fitness
+        // .otherNavigation avoids aggressive iOS .fitness auto-pausing in pocket/vehicle
+        locationManager.activityType = .otherNavigation
         locationManager.pausesLocationUpdatesAutomatically = false
         locationManager.showsBackgroundLocationIndicator = true
 
@@ -129,8 +141,9 @@ final class LocationTrackingService: NSObject {
                 if hasWhenInUseOrAlways && !self.isLocationListening {
                     self.startTrackingIfAuthorized()
                 }
-                if hasMotion && !self.isPedometerActive {
-                    self.startPedometerUpdatesIfAvailable()
+                if hasMotion {
+                    if !self.isPedometerActive { self.startPedometerUpdatesIfAvailable() }
+                    if !self.isMotionActivityActive { self.startMotionActivityUpdatesIfAvailable() }
                 }
             }
         }
@@ -154,7 +167,6 @@ final class LocationTrackingService: NSObject {
             locationManager.requestAlwaysAuthorization()
         case .authorizedWhenInUse:
             locationManager.requestAlwaysAuthorization()
-            // On iOS, if already prompted once, opening Settings lets user switch directly to "Always"
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
                 guard let self else { return }
                 if self.locationManager.authorizationStatus != .authorizedAlways {
@@ -199,6 +211,7 @@ final class LocationTrackingService: NSObject {
             return
         }
         startPedometerUpdatesIfAvailable()
+        startMotionActivityUpdatesIfAvailable()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
             self?.refreshGuardStatus()
         }
@@ -209,27 +222,38 @@ final class LocationTrackingService: NSObject {
         UIApplication.shared.open(url)
     }
 
-    // MARK: - Tracking Lifecycle
+    // MARK: - Tracking Lifecycle (Continuous Lock-Screen Background Tracking)
 
     func startTrackingIfAuthorized() {
         let status = locationManager.authorizationStatus
         guard status == .authorizedWhenInUse || status == .authorizedAlways else {
             liveSnapshot.isRunning = false
+            backgroundActivitySession?.invalidate()
+            backgroundActivitySession = nil
             onLiveSnapshotChanged?(liveSnapshot)
             return
         }
+
+        if backgroundActivitySession == nil && Self.hasLocationBackgroundMode {
+            backgroundActivitySession = CLBackgroundActivitySession()
+        }
+
         if !isLocationListening {
             isLocationListening = true
             locationManager.desiredAccuracy = kCLLocationAccuracyBest
-            locationManager.distanceFilter = isStationaryMode ? 6.0 : kCLDistanceFilterNone
+            locationManager.distanceFilter = kCLDistanceFilterNone
+            locationManager.activityType = .otherNavigation
+            locationManager.pausesLocationUpdatesAutomatically = false
             locationManager.startUpdatingLocation()
             if status == .authorizedAlways {
                 locationManager.startMonitoringSignificantLocationChanges()
             }
         }
+
         liveSnapshot.isRunning = true
         onLiveSnapshotChanged?(liveSnapshot)
         startPedometerUpdatesIfAvailable()
+        startMotionActivityUpdatesIfAvailable()
     }
 
     func refreshTodayStepsOnResume() {
@@ -240,9 +264,34 @@ final class LocationTrackingService: NSObject {
         } else {
             queryTodayPedometerSnapshot()
         }
+        if !isMotionActivityActive {
+            startMotionActivityUpdatesIfAvailable()
+        }
     }
 
-    // MARK: - CoreMotion Pedometer (Steps & Real-Time Cadence)
+    // MARK: - CoreMotion Pedometer & Activity Sensor (Anti-Drift + Real-Time Cadence)
+
+    private func startMotionActivityUpdatesIfAvailable() {
+        guard CMMotionActivityManager.isActivityAvailable(), !isMotionActivityActive else { return }
+        isMotionActivityActive = true
+        motionActivityManager.startActivityUpdates(to: .main) { [weak self] activity in
+            guard let activity else { return }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let clearlyMoving = activity.walking || activity.running || activity.cycling || activity.automotive
+            let isStill = activity.stationary
+            let confident = activity.confidence != .low
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if clearlyMoving && confident {
+                    self.isMotionStationary = false
+                    self.lastMotionActivityMs = nowMs
+                } else if isStill && !clearlyMoving && confident {
+                    self.isMotionStationary = true
+                    self.lastMotionActivityMs = nowMs
+                }
+            }
+        }
+    }
 
     private func startPedometerUpdatesIfAvailable() {
         guard CMPedometer.isStepCountingAvailable() else { return }
@@ -254,6 +303,7 @@ final class LocationTrackingService: NSObject {
         stopPedometer()
         pedometerDayDate = today
         isPedometerActive = true
+        lastObservedSteps = 0
 
         let startOfDay = Calendar.current.startOfDay(for: Date())
         queryTodayPedometerSnapshot()
@@ -275,6 +325,10 @@ final class LocationTrackingService: NSObject {
                     self.startPedometerUpdatesIfAvailable()
                     return
                 }
+                if steps > self.lastObservedSteps {
+                    self.lastObservedSteps = steps
+                    self.lastStepIncreaseMs = nowMs
+                }
                 if cadenceSpm > 0 {
                     self.currentStepCadenceSpm = cadenceSpm
                     self.lastCadenceTimestampMs = nowMs
@@ -293,7 +347,11 @@ final class LocationTrackingService: NSObject {
             guard let data else { return }
             let steps = data.numberOfSteps.intValue
             Task { @MainActor [weak self] in
-                self?.repository?.upsertDailySteps(date: dayStr, steps: steps)
+                guard let self else { return }
+                if steps > self.lastObservedSteps {
+                    self.lastObservedSteps = steps
+                }
+                self.repository?.upsertDailySteps(date: dayStr, steps: steps)
             }
         }
     }
@@ -306,47 +364,61 @@ final class LocationTrackingService: NSObject {
     }
 
     private func freshStepCadence(nowMs: Int64) -> Float {
-        if nowMs - lastCadenceTimestampMs <= 18_000 {
+        let age = nowMs - lastCadenceTimestampMs
+        if age >= -5_000 && age <= 18_000 {
             return currentStepCadenceSpm
         }
         return 0
     }
 
-    // MARK: - Core Location Processing (Exact v2.9.0 Adaptive Filtering & Stay Detection)
+    private func hasRecentSteps(nowMs: Int64) -> Bool {
+        let age = nowMs - lastStepIncreaseMs
+        return age >= -5_000 && age <= 15_000
+    }
+
+    private func isReliableMotionStationary(nowMs: Int64) -> Bool {
+        let age = nowMs - lastMotionActivityMs
+        return isMotionStationary && age >= -5_000 && age <= 60_000 && !hasRecentSteps(nowMs: nowMs)
+    }
+
+    // MARK: - Core Location Processing (Precision Interval + Anti-Drift + Lock-Screen Batch Support)
 
     private func handleIncomingLocation(_ location: CLLocation) {
         let hAcc = location.horizontalAccuracy
-        guard hAcc >= 0, hAcc <= 65.0 else { return }
+        // Reject invalid or very poor fixes (> 55m); track persistence further gates at <= 35m
+        guard hAcc >= 0, hAcc <= 55.0 else { return }
+
         let lat = location.coordinate.latitude
         let lng = location.coordinate.longitude
         guard lat.isFinite, lng.isFinite, abs(lat) <= 90.0, abs(lng) <= 180.0 else { return }
         if abs(lat) < 0.0001 && abs(lng) < 0.0001 { return }
 
         let nowMs = Int64(location.timestamp.timeIntervalSince1970 * 1000)
-        // Ignore very stale cached fixes (> 30 seconds old)
         let wallMs = Int64(Date().timeIntervalSince1970 * 1000)
-        if wallMs - nowMs > 30_000 { return }
+        // Reject very stale cached fixes on cold start, while allowing up to 10 minutes of batched lock-screen GPS fixes
+        if wallMs - nowMs > 600_000 { return }
+        if lastSavedPoint == nil && (wallMs - nowMs) > 60_000 { return }
 
         let dateStr = DailyDateHelper.formatYmd(timestampMs: nowMs)
         let rawSpeed = location.speed >= 0 ? Float(location.speed) : 0
         let rawBearing = location.course >= 0 ? Float(location.course) : -1
+        let cadence = freshStepCadence(nowMs: nowMs)
 
-        // 1. Update adaptive stationary / moving mode
+        // 1. Update stationary / moving state WITHOUT throttling CoreLocation distanceFilter
+        let anchorThreshold = max(14.0, min(hAcc * 0.9, 24.0))
         if let anchorLat = stationaryAnchorLat, let anchorLng = stationaryAnchorLng {
             let anchorDist = GeoMath.distanceMeters(lat1: anchorLat, lng1: anchorLng, lat2: lat, lng2: lng)
-            if anchorDist <= 12.0 && rawSpeed < 0.8 {
-                if !isStationaryMode && (nowMs - stationarySinceMs) >= 45_000 {
+            let looksStill = (anchorDist <= anchorThreshold && rawSpeed < 0.7 && cadence < 28.0)
+                || (isReliableMotionStationary(nowMs: nowMs) && anchorDist <= max(28.0, hAcc * 1.4) && rawSpeed < 1.0)
+            if looksStill {
+                if !isStationaryMode && (nowMs - stationarySinceMs) >= 30_000 {
                     isStationaryMode = true
-                    locationManager.distanceFilter = 6.0
                 }
-            } else {
+            } else if hAcc <= 25.0 || anchorDist >= max(25.0, hAcc * 1.35) {
                 stationaryAnchorLat = lat
                 stationaryAnchorLng = lng
                 stationarySinceMs = nowMs
-                if isStationaryMode {
-                    isStationaryMode = false
-                    locationManager.distanceFilter = kCLDistanceFilterNone
-                }
+                isStationaryMode = false
             }
         } else {
             stationaryAnchorLat = lat
@@ -364,19 +436,22 @@ final class LocationTrackingService: NSObject {
         liveSnapshot.lastUpdateTimeMs = nowMs
         onLiveSnapshotChanged?(liveSnapshot)
 
-        // 3. Persist track point with exact v2.9.0 drift/turn/heartbeat filtering
-        persistTrackPointIfNeeded(
-            date: dateStr,
-            lat: lat,
-            lng: lng,
-            accuracy: Float(hAcc),
-            speed: rawSpeed,
-            bearing: rawBearing,
-            altitude: extractReliableAltitude(location),
-            timestampMs: nowMs
-        )
+        // 3. Persist track point only when accuracy <= 35m (prevents indoor Wi-Fi/cell spiderwebs)
+        if hAcc <= 35.0 {
+            persistTrackPointIfNeeded(
+                date: dateStr,
+                lat: lat,
+                lng: lng,
+                accuracy: Float(hAcc),
+                speed: rawSpeed,
+                bearing: rawBearing,
+                altitude: extractReliableAltitude(location),
+                timestampMs: nowMs,
+                cadence: cadence
+            )
+        }
 
-        // 4. Process stay point detection
+        // 4. Process stay point detection continuously (even indoors with 35-55m accuracy)
         processStayDetection(date: dateStr, lat: lat, lng: lng, accuracy: Float(hAcc), timestampMs: nowMs)
 
         // 5. Periodic live place name update
@@ -400,22 +475,29 @@ final class LocationTrackingService: NSObject {
         speed: Float,
         bearing: Float,
         altitude: Double?,
-        timestampMs: Int64
+        timestampMs: Int64,
+        cadence: Float
     ) {
         guard let repo = repository else { return }
 
+        let intervalMs = Int64(min(max(currentSettings.recordingIntervalSeconds, 1), 15)) * 1000
         var shouldSave = false
         var effectiveSpeed = speed
 
         if let prev = lastSavedPoint, prev.date == date {
             let dtMs = timestampMs - prev.timestamp
+            // Enforce monotonic timestamps and minimum 1s floor
             if dtMs < 1000 { return }
 
             let dist = GeoMath.distanceMeters(lat1: prev.latitude, lng1: prev.longitude, lat2: lat, lng2: lng)
             let calcSpeed = Float(dist / (Double(dtMs) / 1000.0))
 
-            // Impossible jump guard (> 150m & > 89 m/s ≈ 320 km/h)
-            if dist > 150.0 && calcSpeed > 89.0 {
+            // 1. Impossible GPS teleport guard
+            if dist > 150.0 && calcSpeed > 80.0 {
+                return
+            }
+            // 2. Poor-accuracy spike guard (indoor Wi-Fi jump)
+            if accuracy > 20.0 && dist > 45.0 && calcSpeed > 22.0 && speed < 3.0 {
                 return
             }
 
@@ -423,30 +505,50 @@ final class LocationTrackingService: NSObject {
                 effectiveSpeed = calcSpeed
             }
 
-            let minDist = min(max(Double(accuracy) * 0.25, 2.5), 6.0)
-            let isSharpTurn: Bool
-            if bearing >= 0, let prevBearing = lastSavedBearing {
-                isSharpTurn = GeoMath.angleDiffDegrees(bearing, prevBearing) >= 18.0 && dist >= 3.2
-            } else {
-                isSharpTurn = false
-            }
-
-            if isStationaryMode {
-                if (dtMs >= 60_000 && dist >= 2.5) || dtMs >= 180_000 {
+            // 3. Anti-indoor-spiderweb guard: if phone is stationary, ignore drift inside uncertainty circle
+            let motionStill = isReliableMotionStationary(nowMs: timestampMs)
+            if isStationaryMode || motionStill {
+                let breakoutDist = max(22.0, Double(accuracy) * 1.35)
+                let clearOutdoorMove = (accuracy <= 18.0 && speed >= 1.2 && dist >= 6.0)
+                    || (accuracy <= 25.0 && speed >= 1.5 && dist >= 8.0)
+                    || (cadence >= 30.0 && accuracy <= 22.0 && dist >= 4.0)
+                    || (accuracy <= 22.0 && dist >= breakoutDist)
+                if clearOutdoorMove {
+                    isStationaryMode = false
+                    isMotionStationary = false
+                    stationaryAnchorLat = lat
+                    stationaryAnchorLng = lng
+                    stationarySinceMs = timestampMs
                     shouldSave = true
+                } else {
+                    return
                 }
             } else {
-                if dist >= 5.0 || isSharpTurn || (dist >= minDist && (effectiveSpeed >= 0.8 || dtMs >= 6000)) {
+                // 4. Moving mode: honor user-selected 2s / 3s / 5s interval + sharp turn capture
+                // Require displacement >= 1.8m (and outside micro-jitter when accuracy is mediocre)
+                let jitterFloor = accuracy > 16.0 ? max(3.0, Double(accuracy) * 0.45) : 1.8
+                let isSharpTurn: Bool
+                if bearing >= 0, let prevBearing = lastSavedBearing, accuracy <= 20.0 {
+                    isSharpTurn = GeoMath.angleDiffDegrees(bearing, prevBearing) >= 15.0 && dist >= max(2.0, jitterFloor)
+                } else {
+                    isSharpTurn = false
+                }
+
+                if dtMs >= intervalMs && dist >= jitterFloor {
+                    shouldSave = true
+                } else if isSharpTurn {
+                    shouldSave = true
+                } else if dtMs >= max(intervalMs, 3000) && dist >= max(jitterFloor, 4.0) {
                     shouldSave = true
                 }
             }
         } else {
-            shouldSave = true
+            // First point of the day requires decent accuracy
+            shouldSave = accuracy <= 28.0
         }
 
         guard shouldSave else { return }
 
-        let cadence = freshStepCadence(nowMs: timestampMs)
         let mode = ActivityClassifier.classifySample(speedMps: effectiveSpeed, cadenceSpm: cadence)
         let point = TrackPointSnapshot(
             date: date,
@@ -573,9 +675,11 @@ extension LocationTrackingService: CLLocationManagerDelegate {
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        // Sort batched lock-screen fixes chronologically so trajectories never jump backwards
+        let ordered = locations.sorted { $0.timestamp < $1.timestamp }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            for loc in locations {
+            for loc in ordered {
                 self.handleIncomingLocation(loc)
             }
         }

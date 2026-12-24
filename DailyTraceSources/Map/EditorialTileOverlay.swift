@@ -2,15 +2,67 @@ import Foundation
 import MapKit
 import UIKit
 
-// MARK: - Editorial Base Map Tile Overlay (Exact Android v2.9.0 EditorialTileProvider)
+// MARK: - Shared Overzoom Cropping Helper (Prevents Blank Grid When Zooming Past z=18)
+
+private enum TileOverzoomHelper {
+    static func cropAndUpscale(
+        parentPngData: Data,
+        parentZ: Int,
+        targetPath: MKTileOverlayPath,
+        outputSize: Int = 512
+    ) -> Data? {
+        guard targetPath.z > parentZ,
+              let image = UIImage(data: parentPngData),
+              let cg = image.cgImage else {
+            return nil
+        }
+
+        let delta = targetPath.z - parentZ
+        let divisor = 1 << delta
+        let subX = targetPath.x & (divisor - 1)
+        let subY = targetPath.y & (divisor - 1)
+
+        let srcW = CGFloat(cg.width)
+        let srcH = CGFloat(cg.height)
+        let tileW = srcW / CGFloat(divisor)
+        let tileH = srcH / CGFloat(divisor)
+
+        // CGImage.cropping uses top-left origin matching Slippy XYZ tile Y (top=0, bottom=divisor-1)
+        let cropRect = CGRect(
+            x: CGFloat(subX) * tileW,
+            y: CGFloat(subY) * tileH,
+            width: tileW,
+            height: tileH
+        ).integral
+
+        guard cropRect.width >= 1, cropRect.height >= 1,
+              let cropped = cg.cropping(to: cropRect) else {
+            return nil
+        }
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: outputSize, height: outputSize), format: format)
+        let scaled = renderer.image { ctx in
+            ctx.cgContext.interpolationQuality = .high
+            UIImage(cgImage: cropped).draw(in: CGRect(x: 0, y: 0, width: outputSize, height: outputSize))
+        }
+        return scaled.pngData()
+    }
+}
+
+// MARK: - Editorial Base Map Tile Overlay (Exact Android v2.9.0 + Seamless z=19..21 Overzoom)
 
 final class EditorialBaseTileOverlay: MKTileOverlay {
     let isDark: Bool
 
+    private static let nativeMaxZ = 18
+
     private static let memoryCache: NSCache<NSString, NSData> = {
         let c = NSCache<NSString, NSData>()
-        c.countLimit = 220
-        c.totalCostLimit = 48 * 1024 * 1024
+        c.countLimit = 280
+        c.totalCostLimit = 64 * 1024 * 1024
         return c
     }()
 
@@ -35,14 +87,20 @@ final class EditorialBaseTileOverlay: MKTileOverlay {
         super.init(urlTemplate: nil)
         self.canReplaceMapContent = true
         self.minimumZ = 3
-        self.maximumZ = 18
+        self.maximumZ = 22
         self.tileSize = CGSize(width: 256, height: 256)
     }
 
-    override func url(forTilePath path: MKTileOverlayPath) -> URL {
-        let hostIdx = ((path.x + path.y) & 0x7FFFFFFF) % 4 + 1
-        let urlStr = "https://wprd0\(hostIdx).is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=7&x=\(path.x)&y=\(path.y)&z=\(path.z)"
+    private func baseURL(z: Int, x: Int, y: Int) -> URL {
+        let hostIdx = ((x + y) & 0x7FFFFFFF) % 4 + 1
+        let urlStr = "https://wprd0\(hostIdx).is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=2&style=7&x=\(x)&y=\(y)&z=\(z)"
         return URL(string: urlStr)!
+    }
+
+    override func url(forTilePath path: MKTileOverlayPath) -> URL {
+        let clampedZ = min(path.z, Self.nativeMaxZ)
+        let shift = max(0, path.z - clampedZ)
+        return baseURL(z: clampedZ, x: path.x >> shift, y: path.y >> shift)
     }
 
     override func loadTile(at path: MKTileOverlayPath, result: @escaping (Data?, Error?) -> Void) {
@@ -52,39 +110,112 @@ final class EditorialBaseTileOverlay: MKTileOverlay {
             return
         }
 
-        let fileURL = diskCacheDir.appendingPathComponent("\(path.z)_\(path.x)_\(path.y).png")
-        if let diskData = try? Data(contentsOf: fileURL), !diskData.isEmpty {
-            Self.memoryCache.setObject(diskData as NSData, forKey: cacheKey, cost: diskData.count)
-            result(diskData, nil)
+        // Overzoom beyond AMap native z=18 by cropping the cached/fetched z=18 parent tile
+        if path.z > Self.nativeMaxZ {
+            let shift = path.z - Self.nativeMaxZ
+            let parentPath = MKTileOverlayPath(
+                x: path.x >> shift,
+                y: path.y >> shift,
+                z: Self.nativeMaxZ,
+                contentScaleFactor: path.contentScaleFactor
+            )
+            loadNativeTile(z: parentPath.z, x: parentPath.x, y: parentPath.y) { parentData, err in
+                guard let parentData else {
+                    // Fallback to z=17 if z=18 unavailable in rural regions
+                    let shift17 = path.z - 17
+                    self.loadNativeTile(z: 17, x: path.x >> shift17, y: path.y >> shift17) { data17, err17 in
+                        guard let data17 else {
+                            result(nil, err ?? err17)
+                            return
+                        }
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            if let upscaled = TileOverzoomHelper.cropAndUpscale(parentPngData: data17, parentZ: 17, targetPath: path) {
+                                Self.memoryCache.setObject(upscaled as NSData, forKey: cacheKey, cost: upscaled.count)
+                                result(upscaled, nil)
+                            } else {
+                                result(nil, nil)
+                            }
+                        }
+                    }
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if let upscaled = TileOverzoomHelper.cropAndUpscale(parentPngData: parentData, parentZ: Self.nativeMaxZ, targetPath: path) {
+                        Self.memoryCache.setObject(upscaled as NSData, forKey: cacheKey, cost: upscaled.count)
+                        result(upscaled, nil)
+                    } else {
+                        result(nil, nil)
+                    }
+                }
+            }
             return
         }
 
-        var request = URLRequest(url: url(forTilePath: path))
+        loadNativeTile(z: path.z, x: path.x, y: path.y) { data, error in
+            if let data {
+                result(data, nil)
+            } else if path.z == Self.nativeMaxZ {
+                // Rural z=18 fallback to overzoomed z=17
+                self.loadNativeTile(z: 17, x: path.x >> 1, y: path.y >> 1) { data17, err17 in
+                    guard let data17 else {
+                        result(nil, error ?? err17)
+                        return
+                    }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        if let upscaled = TileOverzoomHelper.cropAndUpscale(parentPngData: data17, parentZ: 17, targetPath: path) {
+                            Self.memoryCache.setObject(upscaled as NSData, forKey: cacheKey, cost: upscaled.count)
+                            result(upscaled, nil)
+                        } else {
+                            result(nil, nil)
+                        }
+                    }
+                }
+            } else {
+                result(nil, error)
+            }
+        }
+    }
+
+    private func loadNativeTile(z: Int, x: Int, y: Int, completion: @escaping (Data?, Error?) -> Void) {
+        let cacheKey = "\(isDark ? "d" : "l")_\(z)_\(x)_\(y)" as NSString
+        if let cached = Self.memoryCache.object(forKey: cacheKey) {
+            completion(cached as Data, nil)
+            return
+        }
+
+        let fileURL = diskCacheDir.appendingPathComponent("\(z)_\(x)_\(y).png")
+        if let diskData = try? Data(contentsOf: fileURL), !diskData.isEmpty {
+            Self.memoryCache.setObject(diskData as NSData, forKey: cacheKey, cost: diskData.count)
+            completion(diskData, nil)
+            return
+        }
+
+        var request = URLRequest(url: baseURL(z: z, x: x, y: y))
         request.setValue("DailyTraceiOS/2.9", forHTTPHeaderField: "User-Agent")
 
         let dark = self.isDark
         let targetFileURL = fileURL
         Self.session.dataTask(with: request) { data, response, error in
             if let error {
-                result(nil, error)
+                completion(nil, error)
                 return
             }
             guard let http = response as? HTTPURLResponse,
                   http.statusCode == 200,
                   let rawData = data,
-                  !rawData.isEmpty else {
-                result(nil, nil)
+                  rawData.count > 100 else {
+                completion(nil, nil)
                 return
             }
 
             DispatchQueue.global(qos: .userInitiated).async {
                 guard let processed = Self.remapEditorialPalette(imageData: rawData, isDark: dark) else {
-                    result(rawData, nil)
+                    completion(nil, nil)
                     return
                 }
                 Self.memoryCache.setObject(processed as NSData, forKey: cacheKey, cost: processed.count)
                 try? processed.write(to: targetFileURL, options: .atomic)
-                result(processed, nil)
+                completion(processed, nil)
             }
         }.resume()
     }
@@ -210,15 +341,17 @@ final class EditorialBaseTileOverlay: MKTileOverlay {
     }
 }
 
-// MARK: - Quad-Retina Label Tile Overlay (Exact Android v2.9.0 QuadRetinaLabelProvider)
+// MARK: - Quad-Retina Label Tile Overlay (Exact Android v2.9.0 + Seamless z=19..21 Overzoom)
 
 final class QuadRetinaLabelTileOverlay: MKTileOverlay {
     let isDark: Bool
 
+    private static let nativeMaxZ = 18
+
     private static let memoryCache: NSCache<NSString, NSData> = {
         let c = NSCache<NSString, NSData>()
-        c.countLimit = 180
-        c.totalCostLimit = 36 * 1024 * 1024
+        c.countLimit = 220
+        c.totalCostLimit = 44 * 1024 * 1024
         return c
     }()
 
@@ -243,7 +376,7 @@ final class QuadRetinaLabelTileOverlay: MKTileOverlay {
         super.init(urlTemplate: nil)
         self.canReplaceMapContent = false
         self.minimumZ = 3
-        self.maximumZ = 18
+        self.maximumZ = 22
         self.tileSize = CGSize(width: 256, height: 256)
     }
 
@@ -260,6 +393,62 @@ final class QuadRetinaLabelTileOverlay: MKTileOverlay {
             return
         }
 
+        if path.z > Self.nativeMaxZ {
+            let shift = path.z - Self.nativeMaxZ
+            let parentPath = MKTileOverlayPath(
+                x: path.x >> shift,
+                y: path.y >> shift,
+                z: Self.nativeMaxZ,
+                contentScaleFactor: path.contentScaleFactor
+            )
+            loadNativeLabelTile(at: parentPath) { parentData, _ in
+                if let parentData {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        if let upscaled = TileOverzoomHelper.cropAndUpscale(parentPngData: parentData, parentZ: Self.nativeMaxZ, targetPath: path) {
+                            Self.memoryCache.setObject(upscaled as NSData, forKey: cacheKey, cost: upscaled.count)
+                            result(upscaled, nil)
+                        } else {
+                            result(nil, nil)
+                        }
+                    }
+                    return
+                }
+                // Fallback to z=17 labels if z=18 label tile is unavailable
+                let shift17 = path.z - 17
+                let parent17 = MKTileOverlayPath(
+                    x: path.x >> shift17,
+                    y: path.y >> shift17,
+                    z: 17,
+                    contentScaleFactor: path.contentScaleFactor
+                )
+                self.loadNativeLabelTile(at: parent17) { data17, _ in
+                    guard let data17 else {
+                        result(nil, nil)
+                        return
+                    }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        if let upscaled = TileOverzoomHelper.cropAndUpscale(parentPngData: data17, parentZ: 17, targetPath: path) {
+                            Self.memoryCache.setObject(upscaled as NSData, forKey: cacheKey, cost: upscaled.count)
+                            result(upscaled, nil)
+                        } else {
+                            result(nil, nil)
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        loadNativeLabelTile(at: path, result: result)
+    }
+
+    private func loadNativeLabelTile(at path: MKTileOverlayPath, result: @escaping (Data?, Error?) -> Void) {
+        let cacheKey = "lbl_\(isDark ? "d" : "l")_\(path.z)_\(path.x)_\(path.y)" as NSString
+        if let cached = Self.memoryCache.object(forKey: cacheKey) {
+            result(cached as Data, nil)
+            return
+        }
+
         let fileURL = diskCacheDir.appendingPathComponent("\(path.z)_\(path.x)_\(path.y).png")
         if let diskData = try? Data(contentsOf: fileURL), !diskData.isEmpty {
             Self.memoryCache.setObject(diskData as NSData, forKey: cacheKey, cost: diskData.count)
@@ -270,8 +459,8 @@ final class QuadRetinaLabelTileOverlay: MKTileOverlay {
         let dark = self.isDark
         let targetFileURL = fileURL
 
-        if path.z >= 18 {
-            fetchImage(z: path.z, x: path.x, y: path.y) { img in
+        if path.z >= Self.nativeMaxZ {
+            fetchImage(z: Self.nativeMaxZ, x: path.x, y: path.y) { img in
                 guard let img else {
                     result(nil, nil)
                     return
@@ -348,7 +537,6 @@ final class QuadRetinaLabelTileOverlay: MKTileOverlay {
 
     private static func stitchAndPolishQuad(subImages: [UIImage?], isDark: Bool) -> Data? {
         renderAndPolish(size: 512, isDark: isDark) { ctx in
-            // CoreGraphics origin is bottom-left, so top row (dy=0) is at y=256, bottom row (dy=1) is at y=0
             let rects: [CGRect] = [
                 CGRect(x: 0, y: 256, width: 256, height: 256),
                 CGRect(x: 256, y: 256, width: 256, height: 256),
@@ -374,7 +562,6 @@ final class QuadRetinaLabelTileOverlay: MKTileOverlay {
         var pixels = [UInt8](repeating: 0, count: totalBytes)
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
-        // Draw into a premultiplied context first (required by CGContext on iOS)
         let premulInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         guard let ctx = CGContext(
             data: &pixels,
@@ -402,13 +589,11 @@ final class QuadRetinaLabelTileOverlay: MKTileOverlay {
         while i < totalBytes {
             let rawA = pixels[i + 3]
             if rawA > 0 {
-                // Un-premultiply RGB
                 let alphaNorm = Double(rawA) / 255.0
                 var r = min(255.0, Double(pixels[i]) / alphaNorm)
                 var g = min(255.0, Double(pixels[i + 1]) / alphaNorm)
                 var b = min(255.0, Double(pixels[i + 2]) / alphaNorm)
 
-                // 1. polishLabelBitmap: desaturate + dark-text boost
                 let luma = 0.299 * r + 0.587 * g + 0.114 * b
                 r = 0.22 * r + 0.78 * luma
                 g = 0.22 * g + 0.78 * luma
@@ -421,7 +606,6 @@ final class QuadRetinaLabelTileOverlay: MKTileOverlay {
                     b = min(255.0, b + 1.12 * boost)
                 }
 
-                // 2. Dark mode invert filter: c' = clamp(242 - 0.92 * c, 0, 255)
                 if isDark {
                     r = min(max(242.0 - 0.92 * r, 0.0), 255.0)
                     g = min(max(242.0 - 0.92 * g, 0.0), 255.0)

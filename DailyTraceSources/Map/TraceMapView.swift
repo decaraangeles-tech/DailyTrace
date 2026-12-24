@@ -260,6 +260,12 @@ struct TraceMapView: UIViewRepresentable {
         mapView.isScrollEnabled = !isBackgroundPreview
         mapView.isZoomEnabled = !isBackgroundPreview
         mapView.backgroundColor = isDark ? UIColor(argb: 0xFF151B23) : UIColor(argb: 0xFFE2EAEF)
+        if let zoomRange = MKMapView.CameraZoomRange(
+            minCenterCoordinateDistance: 80,
+            maxCenterCoordinateDistance: 25_000_000
+        ) {
+            mapView.cameraZoomRange = zoomRange
+        }
 
         // Default center: Wuhan (30.5928, 114.305)
         let defaultCenter = CoordTransform.wgs84ToGcj02(lat: 30.5928, lng: 114.305)
@@ -448,7 +454,8 @@ struct TraceMapView: UIViewRepresentable {
                 if let oldLabel = labelTileOverlay { mapView.removeOverlay(oldLabel) }
                 let newBase = EditorialBaseTileOverlay(isDark: isDark)
                 baseTileOverlay = newBase
-                mapView.insertOverlay(newBase, at: 0, level: .aboveRoads)
+                // Always place base tile overlay at .aboveLabels so Apple's native grid & duplicate labels never bleed through
+                mapView.insertOverlay(newBase, at: 0, level: .aboveLabels)
                 labelTileOverlay = nil
                 currentIsDark = isDark
                 currentShowLabels = nil
@@ -575,7 +582,13 @@ struct TraceMapView: UIViewRepresentable {
             if !renderSegs.isEmpty {
                 let next = FastRouteOverlay(renderSegments: renderSegs, signature: sig)
                 currentRouteOverlay = next
-                mapView.addOverlay(next, level: .aboveLabels)
+                if let lbl = labelTileOverlay {
+                    mapView.insertOverlay(next, above: lbl)
+                } else if let base = baseTileOverlay {
+                    mapView.insertOverlay(next, above: base)
+                } else {
+                    mapView.addOverlay(next, level: .aboveLabels)
+                }
             } else {
                 currentRouteOverlay = nil
             }
