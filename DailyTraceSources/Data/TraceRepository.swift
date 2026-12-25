@@ -5,6 +5,7 @@ import SwiftData
 final class TraceRepository {
     let modelContext: ModelContext
     var onDataDidChange: (() -> Void)?
+    private var cachedRecordedDates: Set<String>? = nil
 
     init(modelContext: ModelContext) {
         self.modelContext = modelContext
@@ -64,6 +65,7 @@ final class TraceRepository {
             altitude: snapshot.altitude
         )
         modelContext.insert(entity)
+        cachedRecordedDates?.insert(snapshot.date)
         saveAndNotify()
     }
 
@@ -130,6 +132,7 @@ final class TraceRepository {
             geocodeResolved: geocodeResolved
         )
         modelContext.insert(entity)
+        cachedRecordedDates?.insert(date)
         saveAndNotify()
         return StayPointSnapshot(entity: entity)
     }
@@ -297,6 +300,9 @@ final class TraceRepository {
     // MARK: - Recorded Dates & Bulk Operations
 
     func fetchRecordedDates() -> [String] {
+        if let cached = cachedRecordedDates {
+            return cached.sorted(by: >)
+        }
         var dates = Set<String>()
         if let pts = try? modelContext.fetch(FetchDescriptor<TrackPointEntity>()) {
             for p in pts { dates.insert(p.date) }
@@ -304,6 +310,7 @@ final class TraceRepository {
         if let stays = try? modelContext.fetch(FetchDescriptor<StayPointEntity>()) {
             for s in stays { dates.insert(s.date) }
         }
+        cachedRecordedDates = dates
         return dates.sorted(by: >)
     }
 
@@ -330,6 +337,7 @@ final class TraceRepository {
             for st in steps { modelContext.delete(st) }
         }
 
+        cachedRecordedDates = nil
         saveAndNotify()
     }
 
@@ -346,6 +354,7 @@ final class TraceRepository {
         if let steps = try? modelContext.fetch(FetchDescriptor<DailyStepEntity>()) {
             for st in steps { modelContext.delete(st) }
         }
+        cachedRecordedDates = nil
         saveAndNotify()
     }
 
@@ -447,6 +456,7 @@ final class TraceRepository {
             ))
         }
 
+        cachedRecordedDates = nil
         saveAndNotify()
         return (insertedPoints, insertedStays)
     }

@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UIKit
 
 enum UiEffect: Equatable, Identifiable {
     case toast(id: UUID = UUID(), message: String)
@@ -47,6 +48,8 @@ final class MainViewModel {
 
     private var resolvingStayIds = Set<Int64>()
     private var toastClearTask: Task<Void, Never>? = nil
+    private var isInBackground: Bool = false
+    private var pendingReloadOnForeground: Bool = false
 
     var palette: AppThemePalette {
         AppThemePalette.fromAccent(
@@ -66,21 +69,34 @@ final class MainViewModel {
         self.todayDate = today
         self.selectedDate = today
 
+        self.isInBackground = (UIApplication.shared.applicationState == .background)
         self.trackingService = LocationTrackingService(repository: repository, settings: loadedSettings)
         self.liveSnapshot = trackingService.liveSnapshot
         self.guardStatus = trackingService.guardStatus
 
         repository.onDataDidChange = { [weak self] in
-            self?.reloadAllState()
+            guard let self else { return }
+            if self.isInBackground {
+                self.pendingReloadOnForeground = true
+            } else {
+                self.reloadAllState()
+            }
         }
         trackingService.onLiveSnapshotChanged = { [weak self] snapshot in
-            self?.liveSnapshot = snapshot
+            guard let self else { return }
+            if !self.isInBackground {
+                self.liveSnapshot = snapshot
+            }
         }
         trackingService.onGuardStatusChanged = { [weak self] status in
             self?.guardStatus = status
         }
 
-        reloadAllState()
+        if !isInBackground {
+            reloadAllState()
+        } else {
+            pendingReloadOnForeground = true
+        }
         trackingService.startTrackingIfAuthorized()
     }
 
@@ -110,11 +126,21 @@ final class MainViewModel {
     }
 
     func refreshOnAppForeground() {
+        isInBackground = false
+        pendingReloadOnForeground = false
         refreshTodayIfRolledOver()
         trackingService.refreshGuardStatus()
         trackingService.startTrackingIfAuthorized()
         trackingService.refreshTodayStepsOnResume()
+        liveSnapshot = trackingService.liveSnapshot
         reloadAllState()
+    }
+
+    func handleAppDidEnterBackground() {
+        isInBackground = true
+        EditorialBaseTileOverlay.clearMemoryCache()
+        QuadRetinaLabelTileOverlay.clearMemoryCache()
+        trackingService.prepareForBackground()
     }
 
     func refreshTodayIfRolledOver() {

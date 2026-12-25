@@ -23,6 +23,11 @@ final class LocationTrackingService: NSObject {
     var onLiveSnapshotChanged: ((LiveTrackingSnapshot) -> Void)?
     var onGuardStatusChanged: ((BackgroundGuardStatus) -> Void)?
 
+    private static let departureFenceId = "dailytrace.departure.fence"
+    private static let anchorLatKey = "dt_last_anchor_lat"
+    private static let anchorLngKey = "dt_last_anchor_lng"
+    private static let anchorTsKey = "dt_last_anchor_ts"
+
     private var isLocationListening = false
     private var isStationaryMode = false
     private var isMotionStationary = false
@@ -31,6 +36,12 @@ final class LocationTrackingService: NSObject {
     private var stationaryAnchorLat: Double? = nil
     private var stationaryAnchorLng: Double? = nil
     private var stationarySinceMs: Int64 = 0
+
+    private var lastGeofenceLat: Double? = nil
+    private var lastGeofenceLng: Double? = nil
+    private var lastPersistedAnchorLat: Double? = nil
+    private var lastPersistedAnchorLng: Double? = nil
+    private var lastPersistedAnchorMs: Int64 = 0
 
     private var lastSavedPoint: TrackPointSnapshot? = nil
     private var lastSavedBearing: Float? = nil
@@ -234,19 +245,28 @@ final class LocationTrackingService: NSObject {
             return
         }
 
-        if backgroundActivitySession == nil && Self.hasLocationBackgroundMode {
-            backgroundActivitySession = CLBackgroundActivitySession()
+        if Self.hasLocationBackgroundMode {
+            locationManager.allowsBackgroundLocationUpdates = true
+            if backgroundActivitySession == nil {
+                backgroundActivitySession = CLBackgroundActivitySession()
+            }
         }
+
+        locationManager.desiredAccuracy = kCLLocationAccuracyBest
+        locationManager.distanceFilter = kCLDistanceFilterNone
+        locationManager.activityType = .otherNavigation
+        locationManager.pausesLocationUpdatesAutomatically = false
+        locationManager.startUpdatingLocation()
 
         if !isLocationListening {
             isLocationListening = true
-            locationManager.desiredAccuracy = kCLLocationAccuracyBest
-            locationManager.distanceFilter = kCLDistanceFilterNone
-            locationManager.activityType = .otherNavigation
-            locationManager.pausesLocationUpdatesAutomatically = false
-            locationManager.startUpdatingLocation()
-            if status == .authorizedAlways {
-                locationManager.startMonitoringSignificantLocationChanges()
+        }
+        if status == .authorizedAlways {
+            locationManager.startMonitoringSignificantLocationChanges()
+            locationManager.startMonitoringVisits()
+            if let lat = stationaryAnchorLat ?? liveSnapshot.latitude,
+               let lng = stationaryAnchorLng ?? liveSnapshot.longitude {
+                updateDepartureGeofence(lat: lat, lng: lng, force: false)
             }
         }
 
@@ -254,6 +274,94 @@ final class LocationTrackingService: NSObject {
         onLiveSnapshotChanged?(liveSnapshot)
         startPedometerUpdatesIfAvailable()
         startMotionActivityUpdatesIfAvailable()
+    }
+
+    func prepareForBackground() {
+        let status = locationManager.authorizationStatus
+        guard status == .authorizedWhenInUse || status == .authorizedAlways else { return }
+
+        if Self.hasLocationBackgroundMode {
+            locationManager.allowsBackgroundLocationUpdates = true
+            if backgroundActivitySession == nil {
+                backgroundActivitySession = CLBackgroundActivitySession()
+            }
+        }
+
+        let lat = liveSnapshot.latitude ?? stationaryAnchorLat ?? lastSavedPoint?.latitude
+        let lng = liveSnapshot.longitude ?? stationaryAnchorLng ?? lastSavedPoint?.longitude
+        if let lat, let lng {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            persistLastAnchor(lat: lat, lng: lng, timestampMs: nowMs, force: true)
+            if status == .authorizedAlways {
+                updateDepartureGeofence(lat: lat, lng: lng, force: true)
+            }
+        }
+    }
+
+    private func handleBackgroundWakeupTrigger(source: String) {
+        isStationaryMode = false
+        isMotionStationary = false
+        startTrackingIfAuthorized()
+    }
+
+    private func updateDepartureGeofence(lat: Double, lng: Double, force: Bool) {
+        guard locationManager.authorizationStatus == .authorizedAlways,
+              CLLocationManager.isMonitoringAvailable(for: CLCircularRegion.self) else {
+            return
+        }
+        if !force, let gLat = lastGeofenceLat, let gLng = lastGeofenceLng {
+            let moved = GeoMath.distanceMeters(lat1: gLat, lng1: gLng, lat2: lat, lng2: lng)
+            if moved < 120.0 { return }
+        }
+
+        for existing in locationManager.monitoredRegions where existing.identifier == Self.departureFenceId {
+            locationManager.stopMonitoring(for: existing)
+        }
+        let radius = min(100.0, max(50.0, locationManager.maximumRegionMonitoringDistance))
+        let region = CLCircularRegion(
+            center: CLLocationCoordinate2D(latitude: lat, longitude: lng),
+            radius: radius,
+            identifier: Self.departureFenceId
+        )
+        region.notifyOnExit = true
+        region.notifyOnEntry = false
+        locationManager.startMonitoring(for: region)
+        lastGeofenceLat = lat
+        lastGeofenceLng = lng
+    }
+
+    private func persistLastAnchor(lat: Double, lng: Double, timestampMs: Int64, force: Bool = false) {
+        if !force, let pLat = lastPersistedAnchorLat, let pLng = lastPersistedAnchorLng {
+            let moved = GeoMath.distanceMeters(lat1: pLat, lng1: pLng, lat2: lat, lng2: lng)
+            if moved < 25.0 && (timestampMs - lastPersistedAnchorMs) < 60_000 {
+                return
+            }
+        }
+        let defaults = UserDefaults.standard
+        defaults.set(lat, forKey: Self.anchorLatKey)
+        defaults.set(lng, forKey: Self.anchorLngKey)
+        defaults.set(NSNumber(value: timestampMs), forKey: Self.anchorTsKey)
+        lastPersistedAnchorLat = lat
+        lastPersistedAnchorLng = lng
+        lastPersistedAnchorMs = timestampMs
+    }
+
+    private func loadPersistedAnchor() -> (lat: Double, lng: Double, ts: Int64)? {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: Self.anchorLatKey) != nil,
+              defaults.object(forKey: Self.anchorLngKey) != nil,
+              let tsNum = defaults.object(forKey: Self.anchorTsKey) as? NSNumber else {
+            return nil
+        }
+        let lat = defaults.double(forKey: Self.anchorLatKey)
+        let lng = defaults.double(forKey: Self.anchorLngKey)
+        let ts = tsNum.int64Value
+        guard lat.isFinite, lng.isFinite, abs(lat) <= 90.0, abs(lng) <= 180.0,
+              !(abs(lat) < 0.0001 && abs(lng) < 0.0001),
+              ts > 0 else {
+            return nil
+        }
+        return (lat, lng, ts)
     }
 
     func refreshTodayStepsOnResume() {
@@ -395,9 +503,8 @@ final class LocationTrackingService: NSObject {
 
         let nowMs = Int64(location.timestamp.timeIntervalSince1970 * 1000)
         let wallMs = Int64(Date().timeIntervalSince1970 * 1000)
-        // Reject very stale cached fixes on cold start, while allowing up to 10 minutes of batched lock-screen GPS fixes
+        // Allow up to 10 minutes for iOS batched background delivery while screen is locked
         if wallMs - nowMs > 600_000 { return }
-        if lastSavedPoint == nil && (wallMs - nowMs) > 60_000 { return }
 
         let dateStr = DailyDateHelper.formatYmd(timestampMs: nowMs)
         let rawSpeed = location.speed >= 0 ? Float(location.speed) : 0
@@ -413,6 +520,7 @@ final class LocationTrackingService: NSObject {
             if looksStill {
                 if !isStationaryMode && (nowMs - stationarySinceMs) >= 30_000 {
                     isStationaryMode = true
+                    updateDepartureGeofence(lat: anchorLat, lng: anchorLng, force: false)
                 }
             } else if hAcc <= 25.0 || anchorDist >= max(25.0, hAcc * 1.35) {
                 stationaryAnchorLat = lat
@@ -436,8 +544,9 @@ final class LocationTrackingService: NSObject {
         liveSnapshot.lastUpdateTimeMs = nowMs
         onLiveSnapshotChanged?(liveSnapshot)
 
-        // 3. Persist track point only when accuracy <= 35m (prevents indoor Wi-Fi/cell spiderwebs)
-        if hAcc <= 35.0 {
+        // 3. Persist track point when accuracy <= 35m (or <= 45m while actively moving on GPS warmup)
+        let canPersist = (hAcc <= 35.0) || (hAcc <= 45.0 && (rawSpeed >= 1.2 || cadence >= 28.0))
+        if canPersist {
             persistTrackPointIfNeeded(
                 date: dateStr,
                 lat: lat,
@@ -449,6 +558,8 @@ final class LocationTrackingService: NSObject {
                 timestampMs: nowMs,
                 cadence: cadence
             )
+            persistLastAnchor(lat: lat, lng: lng, timestampMs: nowMs)
+            updateDepartureGeofence(lat: lat, lng: lng, force: false)
         }
 
         // 4. Process stay point detection continuously (even indoors with 35-55m accuracy)
@@ -513,6 +624,7 @@ final class LocationTrackingService: NSObject {
                     || (accuracy <= 25.0 && speed >= 1.5 && dist >= 8.0)
                     || (cadence >= 30.0 && accuracy <= 22.0 && dist >= 4.0)
                     || (accuracy <= 22.0 && dist >= breakoutDist)
+                    || (dist >= max(40.0, Double(accuracy) * 1.5))
                 if clearOutdoorMove {
                     isStationaryMode = false
                     isMotionStationary = false
@@ -543,8 +655,38 @@ final class LocationTrackingService: NSObject {
                 }
             }
         } else {
-            // First point of the day requires decent accuracy
-            shouldSave = accuracy <= 28.0
+            // First point of the day: accept normal GPS warmup fixes and seed departure origin if woken by geofence
+            shouldSave = (accuracy <= 35.0) || (accuracy <= 45.0 && (speed >= 1.2 || cadence >= 28.0))
+            if shouldSave, let anchor = loadPersistedAnchor() {
+                let anchorAgeMs = timestampMs - anchor.ts
+                let distFromAnchor = GeoMath.distanceMeters(
+                    lat1: anchor.lat, lng1: anchor.lng,
+                    lat2: lat, lng2: lng
+                )
+                if anchorAgeMs >= 0 && anchorAgeMs <= 86_400_000 && distFromAnchor >= 40.0 && distFromAnchor <= 500.0 {
+                    let targetDate = Date(timeIntervalSince1970: Double(timestampMs) / 1000.0)
+                    let startOfDayMs = Int64(Calendar.current.startOfDay(for: targetDate).timeIntervalSince1970 * 1000)
+                    let estTravelSec = min(max(Int64(distFromAnchor / 3.0), 15), 120)
+                    let seedTs = max(startOfDayMs, timestampMs - estTravelSec * 1000)
+                    if seedTs <= timestampMs - 5_000 {
+                        let seedPoint = TrackPointSnapshot(
+                            date: date,
+                            latitude: anchor.lat,
+                            longitude: anchor.lng,
+                            accuracy: accuracy,
+                            speed: max(0.5, effectiveSpeed),
+                            bearing: max(0, bearing),
+                            timestamp: seedTs,
+                            provider: "anchor",
+                            activityType: ActivityClassifier.classifySample(speedMps: effectiveSpeed, cadenceSpm: cadence).code,
+                            stepCadenceSpm: cadence,
+                            altitude: altitude
+                        )
+                        repo.insertTrackPoint(seedPoint)
+                        lastSavedPoint = seedPoint
+                    }
+                }
+            }
         }
 
         guard shouldSave else { return }
@@ -683,6 +825,26 @@ extension LocationTrackingService: CLLocationManagerDelegate {
                 self.handleIncomingLocation(loc)
             }
         }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didExitRegion region: CLRegion) {
+        let regionId = region.identifier
+        Task { @MainActor [weak self] in
+            self?.handleBackgroundWakeupTrigger(source: "exit:\(regionId)")
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, didVisit visit: CLVisit) {
+        let isDeparture = (visit.departureDate != .distantFuture)
+        Task { @MainActor [weak self] in
+            if isDeparture {
+                self?.handleBackgroundWakeupTrigger(source: "visit_departure")
+            }
+        }
+    }
+
+    nonisolated func locationManager(_ manager: CLLocationManager, monitoringDidFailFor region: CLRegion?, withError error: Error) {
+        // Ignore transient region monitoring errors; continuous updates & SLC remain active.
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {

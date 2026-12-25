@@ -74,6 +74,10 @@ final class EditorialBaseTileOverlay: MKTileOverlay {
         return URLSession(configuration: cfg)
     }()
 
+    static func clearMemoryCache() {
+        memoryCache.removeAllObjects()
+    }
+
     private let diskCacheDir: URL
 
     init(isDark: Bool) {
@@ -362,6 +366,10 @@ final class QuadRetinaLabelTileOverlay: MKTileOverlay {
         cfg.httpMaximumConnectionsPerHost = 8
         return URLSession(configuration: cfg)
     }()
+
+    static func clearMemoryCache() {
+        memoryCache.removeAllObjects()
+    }
 
     private let diskCacheDir: URL
 

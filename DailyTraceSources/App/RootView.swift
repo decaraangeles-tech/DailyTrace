@@ -116,8 +116,13 @@ struct RootView: View {
         .environment(\.appPalette, palette)
         .preferredColorScheme(palette.isDark ? .dark : .light)
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active {
+            switch newPhase {
+            case .active:
                 viewModel.refreshOnAppForeground()
+            case .background:
+                viewModel.handleAppDidEnterBackground()
+            default:
+                break
             }
         }
         .fileExporter(

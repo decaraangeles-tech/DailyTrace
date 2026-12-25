@@ -1,8 +1,31 @@
 import SwiftUI
 import SwiftData
+import UIKit
+
+@MainActor
+final class DailyTraceAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        true
+    }
+
+    func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
+        EditorialBaseTileOverlay.clearMemoryCache()
+        QuadRetinaLabelTileOverlay.clearMemoryCache()
+    }
+
+    func applicationDidEnterBackground(_ application: UIApplication) {
+        EditorialBaseTileOverlay.clearMemoryCache()
+        QuadRetinaLabelTileOverlay.clearMemoryCache()
+    }
+}
 
 @main
 struct DailyTraceApp: App {
+    @UIApplicationDelegateAdaptor(DailyTraceAppDelegate.self) private var appDelegate
+
     private let modelContainer: ModelContainer
     @State private var viewModel: MainViewModel
 
